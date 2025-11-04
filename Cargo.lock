@@ -917,6 +917,7 @@ dependencies = [
  "borsh",
  "near-sdk",
  "near-workspaces",
+ "schemars 0.8.22",
  "serde_json",
  "tokio",
 ]

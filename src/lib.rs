@@ -1,13 +1,12 @@
 // src/lib.rs
 use borsh::{BorshDeserialize, BorshSerialize};
 use near_sdk::collections::{LookupMap, LookupSet, UnorderedSet};
-use near_sdk::json_types::{U128, U64};
+use near_sdk::json_types::U128;
 use near_sdk::{
     env, near_bindgen, require, AccountId, BorshStorageKey, PanicOnDefault, Promise, PromiseOrValue,
     Gas, PromiseResult, NearToken,
 };
 use near_sdk::serde::{Deserialize, Serialize};
-use near_sdk::schemars::JsonSchema;
 
 const GAS_FOR_FT_TRANSFER: Gas = Gas::from_tgas(10); // 10 Tgas
 const ONE_YOCTO: NearToken = NearToken::from_yoctonear(1);
@@ -32,7 +31,7 @@ pub struct Balances {
     pub winnings: u128,
 }
 
-#[derive(Clone, Serialize, Deserialize, BorshDeserialize, BorshSerialize, JsonSchema)]
+#[derive(Clone, Serialize, Deserialize, BorshDeserialize, BorshSerialize)]
 #[serde(crate = "near_sdk::serde")]
 pub struct Params {
     pub fee_bps_winnings: u16, // fee on winnings only
@@ -50,14 +49,14 @@ impl Default for Params {
     }
 }
 
-#[derive(Serialize, Deserialize, JsonSchema)]
+#[derive(Serialize, Deserialize)]
 #[serde(crate = "near_sdk::serde")]
 pub struct BalancesView {
     pub principal: U128,
     pub winnings: U128,
 }
 
-#[derive(Serialize, Deserialize, JsonSchema)]
+#[derive(Serialize, Deserialize)]
 #[serde(crate = "near_sdk::serde")]
 pub struct TotalsView {
     pub sum_principal: U128,
