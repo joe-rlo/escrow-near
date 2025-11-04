@@ -911,9 +911,10 @@ dependencies = [
 ]
 
 [[package]]
-name = "example"
+name = "escrow_ledger"
 version = "0.1.0"
 dependencies = [
+ "borsh",
  "near-sdk",
  "near-workspaces",
  "serde_json",

@@ -1,15 +1,16 @@
 // src/lib.rs
-use near_sdk::borsh::{self, BorshDeserialize, BorshSerialize};
+use borsh::{BorshDeserialize, BorshSerialize};
 use near_sdk::collections::{LookupMap, LookupSet, UnorderedSet};
 use near_sdk::json_types::{U128, U64};
 use near_sdk::{
     env, near_bindgen, require, AccountId, BorshStorageKey, PanicOnDefault, Promise, PromiseOrValue,
-    Gas, PromiseResult,
+    Gas, PromiseResult, NearToken,
 };
-use serde::{Deserialize, Serialize};
+use near_sdk::serde::{Deserialize, Serialize};
+use near_sdk::schemars::JsonSchema;
 
-const GAS_FOR_FT_TRANSFER: Gas = Gas(10_000_000_000_000); // 10 Tgas
-const ONE_YOCTO: u128 = 1;
+const GAS_FOR_FT_TRANSFER: Gas = Gas::from_tgas(10); // 10 Tgas
+const ONE_YOCTO: NearToken = NearToken::from_yoctonear(1);
 const BASIS_POINTS: u128 = 10_000;
 
 #[derive(BorshSerialize, BorshStorageKey)]
@@ -25,14 +26,14 @@ enum StorageKey {
 }
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize, BorshDeserialize, BorshSerialize)]
-#[serde(crate = "serde")]
+#[serde(crate = "near_sdk::serde")]
 pub struct Balances {
     pub principal: u128,
     pub winnings: u128,
 }
 
-#[derive(Clone, Serialize, Deserialize, BorshDeserialize, BorshSerialize)]
-#[serde(crate = "serde")]
+#[derive(Clone, Serialize, Deserialize, BorshDeserialize, BorshSerialize, JsonSchema)]
+#[serde(crate = "near_sdk::serde")]
 pub struct Params {
     pub fee_bps_winnings: u16, // fee on winnings only
     pub paused: bool,
@@ -49,15 +50,15 @@ impl Default for Params {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(crate = "serde")]
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(crate = "near_sdk::serde")]
 pub struct BalancesView {
     pub principal: U128,
     pub winnings: U128,
 }
 
-#[derive(Serialize, Deserialize)]
-#[serde(crate = "serde")]
+#[derive(Serialize, Deserialize, JsonSchema)]
+#[serde(crate = "near_sdk::serde")]
 pub struct TotalsView {
     pub sum_principal: U128,
     pub sum_winnings: U128,
@@ -116,12 +117,12 @@ impl EscrowLedger {
     pub fn storage_deposit(&mut self, account_id: Option<AccountId>) {
         let deposit = env::attached_deposit();
         // Flat fee model. Adjust as you like.
-        let min_required: u128 = 125_000_000_000_000_000_000_000; // 0.125 NEAR
+        let min_required = NearToken::from_yoctonear(125_000_000_000_000_000_000_000); // 0.125 NEAR
         require!(deposit >= min_required, "insufficient deposit");
         let acc = account_id.unwrap_or_else(env::predecessor_account_id);
         self.storage_registry.insert(&acc);
         let refund = deposit.saturating_sub(min_required);
-        if refund > 0 {
+        if refund > NearToken::from_yoctonear(0) {
             Promise::new(env::predecessor_account_id()).transfer(refund);
         }
     }
@@ -148,7 +149,7 @@ impl EscrowLedger {
             sum_winnings: U128(sum_winnings),
             house_pool: U128(pool),
             fee_vault: U128(vault),
-            on_chain_balance_hint: U128(env::account_balance()),
+            on_chain_balance_hint: U128(env::account_balance().as_yoctonear()),
         }
     }
 
@@ -207,14 +208,10 @@ impl EscrowLedger {
         require!(vault >= a, "insufficient fee vault");
         vault -= a;
         self.fee_vault.insert(&token, &vault);
-        ext_ft::ft_transfer(
-            to,
-            U128(a),
-            None,
-            token,
-            ONE_YOCTO,
-            GAS_FOR_FT_TRANSFER,
-        );
+        ext_ft::ext(token.clone())
+            .with_attached_deposit(ONE_YOCTO)
+            .with_static_gas(GAS_FOR_FT_TRANSFER)
+            .ft_transfer(to, U128(a), None);
     }
 
     /* ===================== Core flows ===================== */
@@ -342,7 +339,10 @@ impl EscrowLedger {
         self.balances.insert(&key(&token, &caller), &b);
 
         let receiver = to.unwrap_or_else(|| caller.clone());
-        ext_ft::ft_transfer(receiver, U128(a), None, token, ONE_YOCTO, GAS_FOR_FT_TRANSFER);
+        ext_ft::ext(token.clone())
+            .with_attached_deposit(ONE_YOCTO)
+            .with_static_gas(GAS_FOR_FT_TRANSFER)
+            .ft_transfer(receiver, U128(a), None);
         env::log_str(&format!(
             "Withdraw {{ user: {}, token: {}, amount: {} }}",
             caller, token, a
