@@ -12,11 +12,11 @@
 set -e  # Exit on error
 
 # Configuration - Update these with your test account IDs
-CONTRACT_ID="escrow.testnet"
-OWNER_ID="owner.testnet"
-SETTLER_ID="settler.testnet"
-USER_ID="user.testnet"
-TOKEN_ID="token.testnet"
+CONTRACT_ID="escrowizer.testnet"
+OWNER_ID="escrowizer.testnet"
+SETTLER_ID="escrowizer.testnet"
+USER_ID="escrowizer.testnet"
+TOKEN_ID="dev-1703408285864-78771675931592"
 
 # Colors for output
 GREEN='\033[0;32m'
@@ -38,11 +38,7 @@ run_command() {
     echo ""
 }
 
-# 1. Initialize Contract
-print_section "1. Initialize Contract"
-run_command "near call $CONTRACT_ID new \
-    '{\"owner\": \"$OWNER_ID\", \"allow_tokens\": [\"$TOKEN_ID\"], \"settlers\": [\"$SETTLER_ID\"]}' \
-    --accountId $OWNER_ID"
+
 
 # 2. Storage Deposit
 print_section "2. User Storage Deposit"

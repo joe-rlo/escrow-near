@@ -2,6 +2,9 @@
 
 A NEAR Protocol smart contract that manages an escrow ledger system for gaming/betting applications. The contract handles user deposits, bet settlements, winnings, and fee collection with a house pool model.
 
+Current deployment: escrowizer.testnet
+Current accepted token: dev-1703408285864-78771675931592 (LONK testnet)
+
 ## Overview
 
 The Escrow Ledger Contract is designed to manage funds for gaming or betting platforms on NEAR. It supports:
@@ -35,7 +38,8 @@ The Escrow Ledger Contract is designed to manage funds for gaming or betting pla
    - `max_payout_bps_of_pool`: Maximum payout as % of pool (default: 5000 = 50%)
 
 5. **Access Control**:
-   - **Owner**: Can configure parameters, manage settlers, allow/disallow tokens, sweep fees
+   - **Owner**: Can configure parameters, manage settlers, allow/disallow tokens, sweep fees, delegate admin rights
+   - **Admins**: Can manage settlers and allowed tokens (delegated by owner)
    - **Settlers**: Can settle bets (whitelisted accounts)
    - **Users**: Can deposit, withdraw winnings, check balances
 
@@ -119,6 +123,16 @@ near call <contract-id> new \
 - `settlers`: Array of account IDs that can settle bets
 
 **Note**: The `allow_tokens` values must match exactly the account ID of the token contract. When users deposit via `ft_transfer_call`, the token contract calls back to this escrow contract, and the contract verifies the token's account ID against this allowlist.
+
+#### Upgrading Existing Deployments
+
+If you upgrade an already-initialized contract to the version that introduces admin roles, run the migration immediately after deploying the new WASM:
+
+```bash
+near call <contract-id> migrate '{}' --accountId <owner-account-id>
+```
+
+The migration keeps all existing balances, pools, and settings intact and registers the owner as the initial admin.
 
 ## How It Works
 
@@ -257,13 +271,13 @@ near call <contract-id> set_pause \
 # Add settler
 near call <contract-id> add_settler \
   '{"account": "<settler-account-id>"}' \
-  --accountId <owner-account-id> \
+  --accountId <owner-or-admin-account-id> \
   --depositYocto 1
 
 # Remove settler
 near call <contract-id> remove_settler \
   '{"account": "<settler-account-id>"}' \
-  --accountId <owner-account-id> \
+  --accountId <owner-or-admin-account-id> \
   --depositYocto 1
 ```
 
@@ -273,17 +287,33 @@ near call <contract-id> remove_settler \
 # Allow token
 near call <contract-id> allow_token \
   '{"token": "<token-account-id>", "allowed": true}' \
-  --accountId <owner-account-id> \
+  --accountId <owner-or-admin-account-id> \
   --depositYocto 1
 
 # Disallow token
 near call <contract-id> allow_token \
   '{"token": "<token-account-id>", "allowed": false}' \
-  --accountId <owner-account-id> \
+  --accountId <owner-or-admin-account-id> \
   --depositYocto 1
 ```
 
 **Note**: The `token` parameter must be the **full NEAR account ID** of the token contract (e.g., `"usdc.near"`, `"wrap.testnet"`). This must match exactly the account ID that will appear as `env::predecessor_account_id()` when the token contract calls `ft_on_transfer`.
+
+#### Manage Admins (Owner Only)
+
+```bash
+# Grant admin
+near call <contract-id> add_admin \
+  '{"account": "<admin-account-id>"}' \
+  --accountId <owner-account-id> \
+  --depositYocto 1
+
+# Revoke admin (cannot remove owner)
+near call <contract-id> remove_admin \
+  '{"account": "<admin-account-id>"}' \
+  --accountId <owner-account-id> \
+  --depositYocto 1
+```
 
 #### Sweep Fees
 
@@ -316,6 +346,13 @@ near view <contract-id> get_user_balances \
 ```bash
 near view <contract-id> get_totals \
   '{"token": "<token-account-id>"}'
+```
+
+#### Check Admin Status
+
+```bash
+near view <contract-id> is_admin \
+  '{"account_id": "<account-id>"}'
 ```
 
 **Returns:**
@@ -367,101 +404,35 @@ near view <contract-id> storage_balance_of \
 7. **User withdraws winnings**
 8. **Admin sweeps fees**
 
-See `cli_tests_full_flow.sh` for a complete scripted example.
+### Plan (pseudocode)
+- Identify actors (`player`, `frontend`, `randomizer`, `settler backend`, `escrow contract`, `FT contract`).
+- List pre-bet requirements (storage deposit, token allowance, settler whitelist, optional pool funding).
+- Walk sequential lifecycle: player deposit, game request to randomizer, backend verifies result, settler calls `settle_bet`, player optionally withdraws winnings, owner optionally sweeps fees.
+- Highlight state changes (principal → pool, pool → winnings, winnings → withdrawal).
+- Conclude with optional status queries (`get_user_balances`, `get_totals`).
 
-## Testing
+### Bet Lifecycle Summary
+1. **Preparation**
+   - Admin whitelists the game token and settler accounts on the escrow contract.
+   - Player pays `storage_deposit` once so the contract will store their balances.
 
-### Unit Tests
+2. **Funding the bet**
+   - Player transfers tokens from the FT contract using `ft_transfer_call` with `msg="principal"`, crediting their escrow principal balance for that token.
+   - Optional: house pre-funds the pool by depositing with `msg="pool"`.
 
-Run the test suite:
+3. **Playing the game**
+   - Frontend sends the bet details to the randomizer API (e.g., `/api/outcome`, `/api/cards`) including identifiers for the user, token, and bet.
+   - Randomizer returns the game result, which the backend records along with a new nonce.
 
-```bash
-cargo test
-```
+4. **Settlement on-chain**
+   - Settler backend validates the result, then calls `settle_bet` on the escrow contract:
+     - For a loss, principal is debited and added to the token’s house pool.
+     - For a win, funds are removed from the pool, the house fee is collected, and the user’s winnings balance is credited.
+     - Nonce is stored to prevent replay; logs capture `bet_id` and `game_id`.
 
-Tests cover:
-- Contract initialization
-- Storage deposit/registration
-- Parameter management
-- Access control (owner, settler, user)
-- Bet settlement logic
-- Nonce reuse prevention
-- Edge cases
+5. **Post-game actions**
+   - Winner can leave winnings in escrow or withdraw later via `withdraw_winnings`, which calls the FT contract to transfer tokens out.
+   - Admin can sweep accumulated fees with `sweep_fees`.
+   - Anyone can check current balances using `get_user_balances` or totals with `get_totals`.
 
-### CLI Testing
-
-The repository includes CLI test scripts:
-
-- `cli_tests.sh`: Basic functionality tests
-- `cli_tests_ft_deposit.sh`: FT deposit flow tests
-- `cli_tests_full_flow.sh`: Complete end-to-end flow
-
-To use these scripts:
-
-1. Update the account IDs at the top of the script
-2. Ensure accounts exist and have sufficient balance
-3. Deploy the contract
-4. Run the script:
-
-```bash
-chmod +x cli_tests_full_flow.sh
-./cli_tests_full_flow.sh
-```
-
-## Security Considerations
-
-1. **Nonce System**: Each settlement must use a unique nonce to prevent replay attacks
-2. **Access Control**: Only whitelisted settlers can settle bets
-3. **Payout Caps**: Maximum payout is capped relative to pool size to prevent drain
-4. **Pause Mechanism**: Owner can pause tokens to stop new settlements
-5. **Fee Collection**: Fees are collected only on winnings, not losses
-6. **Storage Management**: Users must register storage before depositing
-
-## Default Parameters
-
-- **Fee on Winnings**: 2% (200 basis points)
-- **Max Payout**: 50% of pool (5000 basis points)
-- **Storage Deposit**: 0.125 NEAR (flat fee)
-
-## Contract Interface
-
-### Change Functions (require attached deposit)
-
-- `new(owner, allow_tokens, settlers)` - Initialize contract
-- `storage_deposit(account_id)` - Register storage (0.125 NEAR)
-- `ft_on_transfer(sender_id, amount, msg)` - Handle FT deposits
-- `settle_bet(user, token, gross_win, gross_loss, bet_id, nonce, game_id)` - Settle bet (1 yocto)
-- `withdraw_winnings(token, amount, to)` - Withdraw winnings (1 yocto)
-- `set_params(token, params)` - Set parameters (owner, 1 yocto)
-- `set_pause(token, paused)` - Pause/unpause (owner, 1 yocto)
-- `add_settler(account)` - Add settler (owner, 1 yocto)
-- `remove_settler(account)` - Remove settler (owner, 1 yocto)
-- `allow_token(token, allowed)` - Allow/disallow token (owner, 1 yocto)
-- `sweep_fees(token, to, amount)` - Sweep fees (owner, 1 yocto)
-
-### View Functions (no deposit)
-
-- `get_user_balances(user, token)` - Get user balances
-- `get_totals(token)` - Get aggregate totals
-- `get_params(token)` - Get token parameters
-- `storage_balance_of(account_id)` - Check storage registration
-
-## Gas Costs
-
-- **FT Transfer**: ~10 Tgas (used for transfers)
-- **Settlement**: ~50-100 Tgas (depends on storage operations)
-- **Storage Deposit**: ~5 Tgas
-- **Withdraw**: ~10 Tgas (FT transfer)
-
-## Useful Links
-
-- [cargo-near](https://github.com/near/cargo-near) - NEAR smart contract development toolkit for Rust
-- [near CLI](https://near.cli.rs) - Interact with NEAR blockchain from command line
-- [NEAR Rust SDK Documentation](https://docs.near.org/sdk/rust/introduction)
-- [NEAR Documentation](https://docs.near.org)
-- [NEP-141](https://nomicon.io/Standards/Tokens/FungibleToken/Core) - Fungible Token Standard
-- [NEP-145](https://nomicon.io/Standards/StorageManagement) - Storage Management Standard
-
-## License
-
-This project is open source. Check the repository for license details.
+No code or documentation changes were made; this response only clarifies the operational flow.

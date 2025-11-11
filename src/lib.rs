@@ -7,6 +7,7 @@ use near_sdk::{
     Gas, PromiseResult, NearToken,
 };
 use near_sdk::serde::{Deserialize, Serialize};
+use schemars::JsonSchema;
 
 const GAS_FOR_FT_TRANSFER: Gas = Gas::from_tgas(10); // 10 Tgas
 const ONE_YOCTO: NearToken = NearToken::from_yoctonear(1);
@@ -22,6 +23,7 @@ enum StorageKey {
     UsedNonces,
     AllowTokens,
     StorageRegistry,
+    Admins,
 }
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize, BorshDeserialize, BorshSerialize)]
@@ -31,7 +33,7 @@ pub struct Balances {
     pub winnings: u128,
 }
 
-#[derive(Clone, Serialize, Deserialize, BorshDeserialize, BorshSerialize)]
+#[derive(Clone, Serialize, Deserialize, BorshDeserialize, BorshSerialize, JsonSchema)]
 #[serde(crate = "near_sdk::serde")]
 pub struct Params {
     pub fee_bps_winnings: u16, // fee on winnings only
@@ -49,20 +51,27 @@ impl Default for Params {
     }
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(crate = "near_sdk::serde")]
 pub struct BalancesView {
+    #[schemars(with = "String")]
     pub principal: U128,
+    #[schemars(with = "String")]
     pub winnings: U128,
 }
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, JsonSchema)]
 #[serde(crate = "near_sdk::serde")]
 pub struct TotalsView {
+    #[schemars(with = "String")]
     pub sum_principal: U128,
+    #[schemars(with = "String")]
     pub sum_winnings: U128,
+    #[schemars(with = "String")]
     pub house_pool: U128,
+    #[schemars(with = "String")]
     pub fee_vault: U128,
+    #[schemars(with = "String")]
     pub on_chain_balance_hint: U128,
 }
 
@@ -85,6 +94,21 @@ pub struct EscrowLedger {
 
     // Minimal storage registry: who pre-paid for storage
     storage_registry: LookupSet<AccountId>,
+
+    admins: UnorderedSet<AccountId>,
+}
+
+#[derive(BorshDeserialize, BorshSerialize)]
+struct LegacyEscrowLedger {
+    owner: AccountId,
+    balances: LookupMap<Vec<u8>, Balances>,
+    house_pool: LookupMap<AccountId, u128>,
+    fee_vault: LookupMap<AccountId, u128>,
+    params: LookupMap<AccountId, Params>,
+    settlers: UnorderedSet<AccountId>,
+    used_nonces: LookupSet<u128>,
+    allow_tokens: UnorderedSet<AccountId>,
+    storage_registry: LookupSet<AccountId>,
 }
 
 #[near_bindgen]
@@ -101,6 +125,7 @@ impl EscrowLedger {
             used_nonces: LookupSet::new(StorageKey::UsedNonces),
             allow_tokens: UnorderedSet::new(StorageKey::AllowTokens),
             storage_registry: LookupSet::new(StorageKey::StorageRegistry),
+            admins: UnorderedSet::new(StorageKey::Admins),
         };
         for t in allow_tokens {
             s.allow_tokens.insert(&t);
@@ -108,6 +133,7 @@ impl EscrowLedger {
         for a in settlers {
             s.settlers.insert(&a);
         }
+        s.admins.insert(&s.owner);
         s
     }
 
@@ -156,6 +182,13 @@ impl EscrowLedger {
         self.params.get(&token).unwrap_or_default()
     }
 
+    pub fn is_admin(&self, account_id: AccountId) -> bool {
+        if account_id == self.owner {
+            return true;
+        }
+        self.admins.contains(&account_id)
+    }
+
     /* ===================== Admin ===================== */
     #[payable]
     pub fn set_params(&mut self, token: AccountId, params: Params) {
@@ -175,27 +208,80 @@ impl EscrowLedger {
 
     #[payable]
     pub fn add_settler(&mut self, account: AccountId) {
-        self.assert_owner();
+        self.assert_owner_or_admin();
         require!(env::attached_deposit() == ONE_YOCTO, "attach 1 yocto");
         self.settlers.insert(&account);
     }
 
     #[payable]
     pub fn remove_settler(&mut self, account: AccountId) {
-        self.assert_owner();
+        self.assert_owner_or_admin();
         require!(env::attached_deposit() == ONE_YOCTO, "attach 1 yocto");
         self.settlers.remove(&account);
     }
 
     #[payable]
     pub fn allow_token(&mut self, token: AccountId, allowed: bool) {
-        self.assert_owner();
+        self.assert_owner_or_admin();
         require!(env::attached_deposit() == ONE_YOCTO, "attach 1 yocto");
         if allowed {
             self.allow_tokens.insert(&token);
         } else {
             self.allow_tokens.remove(&token);
         }
+    }
+
+    #[payable]
+    pub fn add_admin(&mut self, account: AccountId) {
+        self.assert_owner();
+        require!(env::attached_deposit() == ONE_YOCTO, "attach 1 yocto");
+        self.admins.insert(&account);
+    }
+
+    #[payable]
+    pub fn remove_admin(&mut self, account: AccountId) {
+        self.assert_owner();
+        require!(env::attached_deposit() == ONE_YOCTO, "attach 1 yocto");
+        require!(account != self.owner, "owner is always admin");
+        self.admins.remove(&account);
+    }
+
+    #[init(ignore_state)]
+    pub fn migrate() -> Self {
+        let legacy: LegacyEscrowLedger =
+            env::state_read().expect("State does not exist, call new to initialize");
+        require!(
+            env::predecessor_account_id() == legacy.owner,
+            "only owner can migrate"
+        );
+
+        let LegacyEscrowLedger {
+            owner,
+            balances,
+            house_pool,
+            fee_vault,
+            params,
+            settlers,
+            used_nonces,
+            allow_tokens,
+            storage_registry,
+        } = legacy;
+
+        let mut contract = Self {
+            owner,
+            balances,
+            house_pool,
+            fee_vault,
+            params,
+            settlers,
+            used_nonces,
+            allow_tokens,
+            storage_registry,
+            admins: UnorderedSet::new(StorageKey::Admins),
+        };
+        contract.admins.insert(&contract.owner);
+        env::state_write(&contract);
+        contract
     }
 
     #[payable]
@@ -358,6 +444,14 @@ impl EscrowLedger {
 
     fn assert_owner(&self) {
         require!(env::predecessor_account_id() == self.owner, "only owner");
+    }
+
+    fn assert_owner_or_admin(&self) {
+        let caller = env::predecessor_account_id();
+        if caller == self.owner {
+            return;
+        }
+        require!(self.admins.contains(&caller), "only owner or admin");
     }
 
     fn assert_settler(&self) {
