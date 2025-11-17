@@ -134,6 +134,14 @@ near call <contract-id> migrate '{}' --accountId <owner-account-id>
 
 The migration keeps all existing balances, pools, and settings intact and registers the owner as the initial admin.
 
+When upgrading from the admin-enabled version to the release that tracks running balance totals, run:
+
+```bash
+near call <contract-id> migrate_totals '{}' --accountId <owner-account-id>
+```
+
+This rebuilds per-token principal and winnings totals so `get_totals` reflects live values without requiring a full rescan.
+
 ## How It Works
 
 ### 1. Storage Registration
@@ -358,15 +366,15 @@ near view <contract-id> is_admin \
 **Returns:**
 ```json
 {
-  "sum_principal": "0",
-  "sum_winnings": "0",
+  "sum_principal": "10000000000000000000000000",
+  "sum_winnings": "9800000000000000000000000",
   "house_pool": "50000000000000000000000000",
   "fee_vault": "200000000000000000000000",
   "on_chain_balance_hint": "100000000000000000000000000"
 }
 ```
 
-**Note**: `sum_principal` and `sum_winnings` are currently placeholders (return 0) as full aggregation would require iterating all keys. For production, maintain running totals.
+Totals are updated incrementally on every balance change, so this call remains fast regardless of user count.
 
 #### Get Parameters
 

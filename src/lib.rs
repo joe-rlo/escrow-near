@@ -1,5 +1,6 @@
 // src/lib.rs
 use borsh::{BorshDeserialize, BorshSerialize};
+use std::collections::HashMap;
 use near_sdk::collections::{LookupMap, LookupSet, UnorderedSet};
 use near_sdk::json_types::U128;
 use near_sdk::{
@@ -24,6 +25,8 @@ enum StorageKey {
     AllowTokens,
     StorageRegistry,
     Admins,
+    SumPrincipal,
+    SumWinnings,
 }
 
 #[derive(Clone, Copy, Default, Serialize, Deserialize, BorshDeserialize, BorshSerialize)]
@@ -96,10 +99,13 @@ pub struct EscrowLedger {
     storage_registry: LookupSet<AccountId>,
 
     admins: UnorderedSet<AccountId>,
+
+    sum_principal: LookupMap<AccountId, u128>,
+    sum_winnings: LookupMap<AccountId, u128>,
 }
 
 #[derive(BorshDeserialize, BorshSerialize)]
-struct LegacyEscrowLedger {
+struct LegacyEscrowLedgerV0 {
     owner: AccountId,
     balances: LookupMap<Vec<u8>, Balances>,
     house_pool: LookupMap<AccountId, u128>,
@@ -109,6 +115,20 @@ struct LegacyEscrowLedger {
     used_nonces: LookupSet<u128>,
     allow_tokens: UnorderedSet<AccountId>,
     storage_registry: LookupSet<AccountId>,
+}
+
+#[derive(BorshDeserialize, BorshSerialize)]
+struct LegacyEscrowLedgerV1 {
+    owner: AccountId,
+    balances: LookupMap<Vec<u8>, Balances>,
+    house_pool: LookupMap<AccountId, u128>,
+    fee_vault: LookupMap<AccountId, u128>,
+    params: LookupMap<AccountId, Params>,
+    settlers: UnorderedSet<AccountId>,
+    used_nonces: LookupSet<u128>,
+    allow_tokens: UnorderedSet<AccountId>,
+    storage_registry: LookupSet<AccountId>,
+    admins: UnorderedSet<AccountId>,
 }
 
 #[near_bindgen]
@@ -126,6 +146,8 @@ impl EscrowLedger {
             allow_tokens: UnorderedSet::new(StorageKey::AllowTokens),
             storage_registry: LookupSet::new(StorageKey::StorageRegistry),
             admins: UnorderedSet::new(StorageKey::Admins),
+            sum_principal: LookupMap::new(StorageKey::SumPrincipal),
+            sum_winnings: LookupMap::new(StorageKey::SumWinnings),
         };
         for t in allow_tokens {
             s.allow_tokens.insert(&t);
@@ -248,14 +270,14 @@ impl EscrowLedger {
 
     #[init(ignore_state)]
     pub fn migrate() -> Self {
-        let legacy: LegacyEscrowLedger =
+        let legacy: LegacyEscrowLedgerV0 =
             env::state_read().expect("State does not exist, call new to initialize");
         require!(
             env::predecessor_account_id() == legacy.owner,
             "only owner can migrate"
         );
 
-        let LegacyEscrowLedger {
+        let LegacyEscrowLedgerV0 {
             owner,
             balances,
             house_pool,
@@ -278,8 +300,52 @@ impl EscrowLedger {
             allow_tokens,
             storage_registry,
             admins: UnorderedSet::new(StorageKey::Admins),
+            sum_principal: LookupMap::new(StorageKey::SumPrincipal),
+            sum_winnings: LookupMap::new(StorageKey::SumWinnings),
         };
         contract.admins.insert(&contract.owner);
+        contract.rebuild_totals_from_balances();
+        env::state_write(&contract);
+        contract
+    }
+
+    #[init(ignore_state)]
+    pub fn migrate_totals() -> Self {
+        let legacy: LegacyEscrowLedgerV1 =
+            env::state_read().expect("State does not exist, call new to initialize");
+        require!(
+            env::predecessor_account_id() == legacy.owner,
+            "only owner can migrate"
+        );
+
+        let LegacyEscrowLedgerV1 {
+            owner,
+            balances,
+            house_pool,
+            fee_vault,
+            params,
+            settlers,
+            used_nonces,
+            allow_tokens,
+            storage_registry,
+            admins,
+        } = legacy;
+
+        let mut contract = Self {
+            owner,
+            balances,
+            house_pool,
+            fee_vault,
+            params,
+            settlers,
+            used_nonces,
+            allow_tokens,
+            storage_registry,
+            admins,
+            sum_principal: LookupMap::new(StorageKey::SumPrincipal),
+            sum_winnings: LookupMap::new(StorageKey::SumWinnings),
+        };
+        contract.rebuild_totals_from_balances();
         env::state_write(&contract);
         contract
     }
@@ -331,6 +397,7 @@ impl EscrowLedger {
             let k = key(&token, &sender_id);
             let mut b = self.balances.get(&k).unwrap_or_default();
             b.principal = b.principal.saturating_add(a);
+            self.add_sum_principal(&token, a);
             self.balances.insert(&k, &b);
             env::log_str(&format!(
                 "DepositPrincipal {{ user: {}, token: {}, amount: {} }}",
@@ -376,6 +443,7 @@ impl EscrowLedger {
             // move from principal to house pool
             require!(b.principal >= loss, "insufficient principal for loss");
             b.principal -= loss;
+            self.sub_sum_principal(&token, loss);
             pool = pool.saturating_add(loss);
             // no fee on losses
         } else if win > 0 {
@@ -392,6 +460,7 @@ impl EscrowLedger {
             pool -= payout;
 
             b.winnings = b.winnings.saturating_add(payout);
+            self.add_sum_winnings(&token, payout);
             vault = vault.saturating_add(fee);
         } else {
             // no-op settlement still burns nonce to prevent replay
@@ -421,6 +490,34 @@ impl EscrowLedger {
         let a = amount.0;
         require!(b.winnings >= a, "insufficient winnings");
         b.winnings -= a;
+        self.sub_sum_winnings(&token, a);
+        self.balances.insert(&key(&token, &caller), &b);
+
+        let receiver = to.unwrap_or_else(|| caller.clone());
+        ext_ft::ext(token.clone())
+            .with_attached_deposit(ONE_YOCTO)
+            .with_static_gas(GAS_FOR_FT_TRANSFER)
+            .ft_transfer(receiver, U128(a), None);
+        env::log_str(&format!(
+            "Withdraw {{ user: {}, token: {}, amount: {} }}",
+            caller, token, a
+        ));
+    }
+
+    #[payable]
+    pub fn withdraw_principal(
+        &mut self,
+        token: AccountId,
+        amount: U128,
+        to: Option<AccountId>,
+    ) {
+        require!(env::attached_deposit() == ONE_YOCTO, "attach 1 yocto");
+        let caller = env::predecessor_account_id();
+        let mut b = self.balances.get(&key(&token, &caller)).unwrap_or_default();
+        let a = amount.0;
+        require!(b.principal >= a, "insufficient principal");
+        b.principal -= a;
+        self.sub_sum_principal(&token, a);
         self.balances.insert(&key(&token, &caller), &b);
 
         let receiver = to.unwrap_or_else(|| caller.clone());
@@ -436,10 +533,10 @@ impl EscrowLedger {
 
     /* ===================== Internal helpers ===================== */
     fn sum_user_balances(&self, token: &AccountId) -> (u128, u128) {
-        // This is a hint view. A full sum would require tracking aggregates on write.
-        // For production, maintain running totals instead of scanning keys.
-        // Here we return zeros to avoid heavy iteration on chain.
-        (0, 0)
+        (
+            self.sum_principal.get(token).unwrap_or(0),
+            self.sum_winnings.get(token).unwrap_or(0),
+        )
     }
 
     fn assert_owner(&self) {
@@ -457,6 +554,98 @@ impl EscrowLedger {
     fn assert_settler(&self) {
         require!(self.settlers.contains(&env::predecessor_account_id()), "only settler");
     }
+
+    fn add_sum_principal(&mut self, token: &AccountId, amount: u128) {
+        if amount == 0 {
+            return;
+        }
+        let mut total = self.sum_principal.get(token).unwrap_or(0);
+        total = total.saturating_add(amount);
+        self.sum_principal.insert(token, &total);
+    }
+
+    fn sub_sum_principal(&mut self, token: &AccountId, amount: u128) {
+        if amount == 0 {
+            return;
+        }
+        let mut total = self.sum_principal.get(token).unwrap_or(0);
+        if total < amount {
+            self.rebuild_totals_from_balances();
+            total = self.sum_principal.get(token).unwrap_or(0);
+        }
+        require!(total >= amount, "sum principal underflow");
+        total -= amount;
+        if total == 0 {
+            self.sum_principal.remove(token);
+        } else {
+            self.sum_principal.insert(token, &total);
+        }
+    }
+
+    fn add_sum_winnings(&mut self, token: &AccountId, amount: u128) {
+        if amount == 0 {
+            return;
+        }
+        let mut total = self.sum_winnings.get(token).unwrap_or(0);
+        total = total.saturating_add(amount);
+        self.sum_winnings.insert(token, &total);
+    }
+
+    fn sub_sum_winnings(&mut self, token: &AccountId, amount: u128) {
+        if amount == 0 {
+            return;
+        }
+        let mut total = self.sum_winnings.get(token).unwrap_or(0);
+        if total < amount {
+            self.rebuild_totals_from_balances();
+            total = self.sum_winnings.get(token).unwrap_or(0);
+        }
+        require!(total >= amount, "sum winnings underflow");
+        total -= amount;
+        if total == 0 {
+            self.sum_winnings.remove(token);
+        } else {
+            self.sum_winnings.insert(token, &total);
+        }
+    }
+
+    fn rebuild_totals_from_balances(&mut self) {
+        let existing_principal_tokens: Vec<AccountId> =
+            self.sum_principal.iter().map(|(token, _)| token).collect();
+        for token in existing_principal_tokens {
+            self.sum_principal.remove(&token);
+        }
+        let existing_winnings_tokens: Vec<AccountId> =
+            self.sum_winnings.iter().map(|(token, _)| token).collect();
+        for token in existing_winnings_tokens {
+            self.sum_winnings.remove(&token);
+        }
+
+        let mut aggregates: HashMap<AccountId, (u128, u128)> = HashMap::new();
+        for (raw_key, balances) in self.balances.iter() {
+            if balances.principal == 0 && balances.winnings == 0 {
+                continue;
+            }
+            let token = decode_token_from_compound_key(&raw_key);
+            let entry = aggregates.entry(token).or_insert((0, 0));
+            entry.0 = entry.0.saturating_add(balances.principal);
+            entry.1 = entry.1.saturating_add(balances.winnings);
+        }
+
+        for (token, (principal, winnings)) in aggregates {
+            if principal > 0 {
+                self.sum_principal.insert(&token, &principal);
+            } else {
+                self.sum_principal.remove(&token);
+            }
+
+            if winnings > 0 {
+                self.sum_winnings.insert(&token, &winnings);
+            } else {
+                self.sum_winnings.remove(&token);
+            }
+        }
+    }
 }
 
 /* ===================== FT interface ===================== */
@@ -472,4 +661,14 @@ fn key(token: &AccountId, user: &AccountId) -> Vec<u8> {
     v.push(0x1f);
     v.extend_from_slice(user.as_bytes());
     v
+}
+
+fn decode_token_from_compound_key(raw: &[u8]) -> AccountId {
+    let sep = raw
+        .iter()
+        .position(|&b| b == 0x1f)
+        .expect("compound key missing separator");
+    let token_bytes = &raw[..sep];
+    let token_str = String::from_utf8(token_bytes.to_vec()).expect("invalid token account id");
+    AccountId::new_unchecked(token_str)
 }
