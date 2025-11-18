@@ -10,6 +10,7 @@ use near_sdk::serde::{Deserialize, Serialize};
 use schemars::JsonSchema;
 
 const GAS_FOR_FT_TRANSFER: Gas = Gas::from_tgas(10); // 10 Tgas
+const GAS_FOR_RESOLVE_TRANSFER: Gas = Gas::from_tgas(5); // 5 Tgas
 const ONE_YOCTO: NearToken = NearToken::from_yoctonear(1);
 const BASIS_POINTS: u128 = 10_000;
 
@@ -208,14 +209,14 @@ impl EscrowLedger {
 
     #[payable]
     pub fn add_settler(&mut self, account: AccountId) {
-        self.assert_owner_or_admin();
+        self.assert_owner();
         require!(env::attached_deposit() == ONE_YOCTO, "attach 1 yocto");
         self.settlers.insert(&account);
     }
 
     #[payable]
     pub fn remove_settler(&mut self, account: AccountId) {
-        self.assert_owner_or_admin();
+        self.assert_owner();
         require!(env::attached_deposit() == ONE_YOCTO, "attach 1 yocto");
         self.settlers.remove(&account);
     }
@@ -296,7 +297,12 @@ impl EscrowLedger {
         ext_ft::ext(token.clone())
             .with_attached_deposit(ONE_YOCTO)
             .with_static_gas(GAS_FOR_FT_TRANSFER)
-            .ft_transfer(to, U128(a), None);
+            .ft_transfer(to, U128(a), None)
+            .then(
+                ext_self::ext(env::current_account_id())
+                    .with_static_gas(GAS_FOR_RESOLVE_TRANSFER)
+                    .resolve_sweep_fees(token, U128(a)),
+            );
     }
 
     /* ===================== Core flows ===================== */
@@ -417,17 +423,23 @@ impl EscrowLedger {
     ) {
         require!(env::attached_deposit() == ONE_YOCTO, "attach 1 yocto");
         let caller = env::predecessor_account_id();
-        let mut b = self.balances.get(&key(&token, &caller)).unwrap_or_default();
+        let balance_key = key(&token, &caller);
+        let mut b = self.balances.get(&balance_key).unwrap_or_default();
         let a = amount.0;
         require!(b.winnings >= a, "insufficient winnings");
         b.winnings -= a;
-        self.balances.insert(&key(&token, &caller), &b);
+        self.balances.insert(&balance_key, &b);
 
         let receiver = to.unwrap_or_else(|| caller.clone());
         ext_ft::ext(token.clone())
             .with_attached_deposit(ONE_YOCTO)
             .with_static_gas(GAS_FOR_FT_TRANSFER)
-            .ft_transfer(receiver, U128(a), None);
+            .ft_transfer(receiver, U128(a), None)
+            .then(
+                ext_self::ext(env::current_account_id())
+                    .with_static_gas(GAS_FOR_RESOLVE_TRANSFER)
+                    .resolve_withdraw_winnings(token.clone(), caller.clone(), U128(a)),
+            );
         env::log_str(&format!(
             "Withdraw {{ user: {}, token: {}, amount: {} }}",
             caller, token, a
@@ -443,21 +455,98 @@ impl EscrowLedger {
     ) {
         require!(env::attached_deposit() == ONE_YOCTO, "attach 1 yocto");
         let caller = env::predecessor_account_id();
-        let mut b = self.balances.get(&key(&token, &caller)).unwrap_or_default();
+        let balance_key = key(&token, &caller);
+        let mut b = self.balances.get(&balance_key).unwrap_or_default();
         let a = amount.0;
         require!(b.principal >= a, "insufficient principal");
         b.principal -= a;
-        self.balances.insert(&key(&token, &caller), &b);
+        self.balances.insert(&balance_key, &b);
 
         let receiver = to.unwrap_or_else(|| caller.clone());
         ext_ft::ext(token.clone())
             .with_attached_deposit(ONE_YOCTO)
             .with_static_gas(GAS_FOR_FT_TRANSFER)
-            .ft_transfer(receiver, U128(a), None);
+            .ft_transfer(receiver, U128(a), None)
+            .then(
+                ext_self::ext(env::current_account_id())
+                    .with_static_gas(GAS_FOR_RESOLVE_TRANSFER)
+                    .resolve_withdraw_principal(token.clone(), caller.clone(), U128(a)),
+            );
         env::log_str(&format!(
             "Withdraw {{ user: {}, token: {}, amount: {} }}",
             caller, token, a
         ));
+    }
+
+    #[private]
+    pub fn resolve_withdraw_winnings(
+        &mut self,
+        token: AccountId,
+        caller: AccountId,
+        amount: U128,
+    ) {
+        let failed = if env::promise_results_count() == 0 {
+            true
+        } else {
+            !matches!(env::promise_result(0), PromiseResult::Successful(_))
+        };
+        if failed {
+            let balance_key = key(&token, &caller);
+            let mut b = self.balances.get(&balance_key).unwrap_or_default();
+            b.winnings = b.winnings.saturating_add(amount.0);
+            self.balances.insert(&balance_key, &b);
+            env::log_str(&format!(
+                "WithdrawReverted {{ user: {}, token: {}, amount: {} }}",
+                caller,
+                token,
+                amount.0
+            ));
+        }
+    }
+
+    #[private]
+    pub fn resolve_withdraw_principal(
+        &mut self,
+        token: AccountId,
+        caller: AccountId,
+        amount: U128,
+    ) {
+        let failed = if env::promise_results_count() == 0 {
+            true
+        } else {
+            !matches!(env::promise_result(0), PromiseResult::Successful(_))
+        };
+        if failed {
+            let balance_key = key(&token, &caller);
+            let mut b = self.balances.get(&balance_key).unwrap_or_default();
+            b.principal = b.principal.saturating_add(amount.0);
+            self.balances.insert(&balance_key, &b);
+            env::log_str(&format!(
+                "WithdrawReverted {{ user: {}, token: {}, amount: {} }}",
+                caller,
+                token,
+                amount.0
+            ));
+        }
+    }
+
+    #[private]
+    pub fn resolve_sweep_fees(&mut self, token: AccountId, amount: U128) {
+        let failed = if env::promise_results_count() == 0 {
+            true
+        } else {
+            !matches!(env::promise_result(0), PromiseResult::Successful(_))
+        };
+        if failed {
+            let mut vault = self.fee_vault.get(&token).unwrap_or(0);
+            vault = vault.saturating_add(amount.0);
+            self.fee_vault.insert(&token, &vault);
+            env::log_str(&format!(
+                "SweepReverted {{ token: {}, amount: {} }}",
+                token,
+                amount.0
+            ));
+        }
     }
 
     /* ===================== Internal helpers ===================== */
@@ -489,6 +578,13 @@ impl EscrowLedger {
 #[near_sdk::ext_contract(ext_ft)]
 trait FungibleToken {
     fn ft_transfer(&mut self, receiver_id: AccountId, amount: U128, memo: Option<String>);
+}
+
+#[near_sdk::ext_contract(ext_self)]
+trait EscrowLedgerCallbacks {
+    fn resolve_withdraw_winnings(&mut self, token: AccountId, caller: AccountId, amount: U128);
+    fn resolve_withdraw_principal(&mut self, token: AccountId, caller: AccountId, amount: U128);
+    fn resolve_sweep_fees(&mut self, token: AccountId, amount: U128);
 }
 
 /* ===================== Utilities ===================== */
