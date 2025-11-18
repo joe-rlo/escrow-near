@@ -8,7 +8,10 @@
 
 ## 2025-11-17 — Running Totals Maintenance
 - Added `sum_principal` and `sum_winnings` per-token ledgers to maintain totals on every write path (deposits, settlements, withdrawals).
-- Introduced helper methods and a `rebuild_totals_from_balances` routine used during migrations to keep aggregates consistent with existing keys.
-- Added `migrate_totals` for upgrading from the admin-enabled release without losing historical balance data.
-- Updated the README to document the new migration and to note that `get_totals` now returns live values without scanning storage.
+- Introduced owner-only seeding utilities so migrations can accept explicit per-token totals without scanning storage.
+- Added the `migrate_totals` initializer plus a `set_token_totals` change method to bridge legacy deployments and reconcile aggregates as needed.
+- Updated the README with seed/migration instructions and guidance for keeping `get_totals` accurate going forward.
 
+## 2025-11-18 — Security Review Findings
+- Noted that any admin can make themselves a settler via `add_settler`, after which they can fabricate settlements to siphon the house pool into an arbitrary account. Mitigation: restrict settler management to the owner or introduce on-chain signature checks for settlements.
+- Identified that `withdraw_winnings`, `withdraw_principal`, and `sweep_fees` call `ft_transfer` without a success callback. If the token transfer fails, user/admin balances stay debited while funds remain in the contract. Mitigation: add a `PromiseOrValue` callback to restore balances on failure or move transfers into a guarded flow that only finalizes after success.

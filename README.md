@@ -132,15 +132,27 @@ If you upgrade an already-initialized contract to the version that introduces ad
 near call <contract-id> migrate '{}' --accountId <owner-account-id>
 ```
 
-The migration keeps all existing balances, pools, and settings intact and registers the owner as the initial admin.
+The migration keeps all existing balances, pools, and settings intact and registers the owner as the initial admin. You can optionally seed per-token totals as part of the same call if you already know them:
+
+```bash
+near call <contract-id> migrate '{
+  "seeds": [
+    {"token": "<token-account-id>", "sum_principal": "1000000000000000000", "sum_winnings": "500000000000000000"}
+  ]
+}' --accountId <owner-account-id>
+```
 
 When upgrading from the admin-enabled version to the release that tracks running balance totals, run:
 
 ```bash
-near call <contract-id> migrate_totals '{}' --accountId <owner-account-id>
+near call <contract-id> migrate_totals '{
+  "seeds": [
+    {"token": "<token-account-id>", "sum_principal": "1000000000000000000", "sum_winnings": "500000000000000000"}
+  ]
+}' --accountId <owner-account-id>
 ```
 
-This rebuilds per-token principal and winnings totals so `get_totals` reflects live values without requiring a full rescan.
+Pass an empty array if you plan to seed totals later. After migration you can correct or update any token totals with the `set_token_totals` change method documented below.
 
 ## How It Works
 
@@ -323,6 +335,16 @@ near call <contract-id> remove_admin \
   --depositYocto 1
 ```
 
+# Manage token totals (owner only)
+near call <contract-id> set_token_totals \
+  '{
+    "token": "<token-account-id>",
+    "sum_principal": "1000000000000000000",
+    "sum_winnings": "500000000000000000"
+  }' \
+  --accountId <owner-account-id> \
+  --depositYocto 1
+
 #### Sweep Fees
 
 ```bash
@@ -366,15 +388,15 @@ near view <contract-id> is_admin \
 **Returns:**
 ```json
 {
-  "sum_principal": "10000000000000000000000000",
-  "sum_winnings": "9800000000000000000000000",
+  "sum_principal": "1000000000000000000",
+  "sum_winnings": "500000000000000000",
   "house_pool": "50000000000000000000000000",
   "fee_vault": "200000000000000000000000",
   "on_chain_balance_hint": "100000000000000000000000000"
 }
 ```
 
-Totals are updated incrementally on every balance change, so this call remains fast regardless of user count.
+Totals are updated incrementally on every balance change. Use `set_token_totals` if you ever need to reconcile them after an external adjustment.
 
 #### Get Parameters
 
