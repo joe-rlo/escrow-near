@@ -16,3 +16,6 @@
 - Noted that any admin can make themselves a settler via `add_settler`, after which they can fabricate settlements to siphon the house pool into an arbitrary account. Mitigation: restrict settler management to the owner or introduce on-chain signature checks for settlements.
 - Identified that `withdraw_winnings`, `withdraw_principal`, and `sweep_fees` call `ft_transfer` without a success callback. If the token transfer fails, user/admin balances stay debited while funds remain in the contract. Mitigation: add a `PromiseOrValue` callback to restore balances on failure or move transfers into a guarded flow that only finalizes after success.
 - Applied mitigations by requiring owner-only access for settler management and introducing resolve callbacks that restore balances when downstream FT transfers fail.
+
+## 2026-01-04 — Documentation Sync
+- Aligned README with the current contract API: removed obsolete `migrate_totals`/`set_token_totals` guidance, clarified that user totals are hint-only (return zero), updated parameter examples to match defaults, and documented that migration simply seeds the admin set without totals seeding.

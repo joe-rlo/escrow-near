@@ -1,0 +1,18 @@
+{
+  "name": "escrow-contract-scripts",
+  "version": "1.0.0",
+  "description": "Scripts for escrow contract operations",
+  "main": "src/sweep_fees.js",
+  "scripts": {
+    "sweep-fees": "node src/sweep_fees.js"
+  },
+  "dependencies": {
+    "near-api-js": "^0.44.2"
+  },
+  "engines": {
+    "node": ">=16.0.0"
+  }
+}
+
+
+

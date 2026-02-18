@@ -247,6 +247,44 @@ impl EscrowLedger {
         self.admins.remove(&account);
     }
 
+    /// Owner can credit user balances (principal or winnings)
+    #[payable]
+    pub fn add_to_user_balance(
+        &mut self,
+        user: AccountId,
+        token: AccountId,
+        amount: U128,
+        is_winnings: bool,
+    ) {
+        self.assert_owner();
+        require!(env::attached_deposit() == ONE_YOCTO, "attach 1 yocto");
+        require!(self.allow_tokens.contains(&token), "token not allowed");
+        require!(
+            self.storage_registry.contains(&user),
+            "user must register with storage_deposit first"
+        );
+
+        let k = key(&token, &user);
+        let mut b = self.balances.get(&k).unwrap_or_default();
+        let a = amount.0;
+
+        if is_winnings {
+            b.winnings = b.winnings.saturating_add(a);
+            env::log_str(&format!(
+                "AddWinnings {{ user: {}, token: {}, amount: {} }}",
+                user, token, a
+            ));
+        } else {
+            b.principal = b.principal.saturating_add(a);
+            env::log_str(&format!(
+                "AddPrincipal {{ user: {}, token: {}, amount: {} }}",
+                user, token, a
+            ));
+        }
+
+        self.balances.insert(&k, &b);
+    }
+
     #[init(ignore_state)]
     pub fn migrate() -> Self {
         let legacy: LegacyEscrowLedger =
@@ -302,6 +340,26 @@ impl EscrowLedger {
                 ext_self::ext(env::current_account_id())
                     .with_static_gas(GAS_FOR_RESOLVE_TRANSFER)
                     .resolve_sweep_fees(token, U128(a)),
+            );
+    }
+
+    #[payable]
+    pub fn withdraw_from_pool(&mut self, token: AccountId, to: AccountId, amount: U128) {
+        self.assert_owner();
+        require!(env::attached_deposit() == ONE_YOCTO, "attach 1 yocto");
+        let a = amount.0;
+        let mut pool = self.house_pool.get(&token).unwrap_or(0);
+        require!(pool >= a, "insufficient house pool");
+        pool -= a;
+        self.house_pool.insert(&token, &pool);
+        ext_ft::ext(token.clone())
+            .with_attached_deposit(ONE_YOCTO)
+            .with_static_gas(GAS_FOR_FT_TRANSFER)
+            .ft_transfer(to, U128(a), None)
+            .then(
+                ext_self::ext(env::current_account_id())
+                    .with_static_gas(GAS_FOR_RESOLVE_TRANSFER)
+                    .resolve_withdraw_pool(token, U128(a)),
             );
     }
 
@@ -478,6 +536,94 @@ impl EscrowLedger {
         ));
     }
 
+    /// Admin force withdraw: withdraw all balances (principal + winnings) for a specific user
+    /// Only owner can call this. Useful for migration or emergency withdrawals.
+    #[payable]
+    pub fn admin_force_withdraw_for_user(
+        &mut self,
+        token: AccountId,
+        user: AccountId,
+        to: Option<AccountId>,
+    ) {
+        self.assert_owner();
+        require!(env::attached_deposit() == ONE_YOCTO, "attach 1 yocto");
+        require!(self.allow_tokens.contains(&token), "token not allowed");
+
+        let balance_key = key(&token, &user);
+        let mut b = self.balances.get(&balance_key).unwrap_or_default();
+        
+        let total = b.principal.saturating_add(b.winnings);
+        require!(total > 0, "user has no balance");
+
+        // Zero out both balances
+        let principal = b.principal;
+        let winnings = b.winnings;
+        b.principal = 0;
+        b.winnings = 0;
+        self.balances.insert(&balance_key, &b);
+
+        let receiver = to.unwrap_or_else(|| user.clone());
+        
+        // Transfer total amount
+        ext_ft::ext(token.clone())
+            .with_attached_deposit(ONE_YOCTO)
+            .with_static_gas(GAS_FOR_FT_TRANSFER)
+            .ft_transfer(receiver.clone(), U128(total), None)
+            .then(
+                ext_self::ext(env::current_account_id())
+                    .with_static_gas(GAS_FOR_RESOLVE_TRANSFER)
+                    .resolve_admin_force_withdraw(token.clone(), user.clone(), U128(principal), U128(winnings)),
+            );
+        
+        env::log_str(&format!(
+            "AdminForceWithdraw {{ user: {}, token: {}, principal: {}, winnings: {}, total: {}, to: {} }}",
+            user, token, principal, winnings, total, receiver
+        ));
+    }
+
+    /// Admin batch force withdraw: process multiple users at once
+    /// Processes up to 10 users per call to stay within gas limits
+    #[payable]
+    pub fn admin_force_withdraw_batch(
+        &mut self,
+        token: AccountId,
+        users: Vec<AccountId>,
+        to: Option<AccountId>,
+    ) {
+        self.assert_owner();
+        require!(env::attached_deposit() == ONE_YOCTO, "attach 1 yocto");
+        require!(self.allow_tokens.contains(&token), "token not allowed");
+        require!(users.len() <= 10, "max 10 users per batch");
+
+        for user in users {
+            let balance_key = key(&token, &user);
+            let mut b = self.balances.get(&balance_key).unwrap_or_default();
+            
+            let total = b.principal.saturating_add(b.winnings);
+            if total == 0 {
+                continue; // Skip users with no balance
+            }
+
+            let principal = b.principal;
+            let winnings = b.winnings;
+            b.principal = 0;
+            b.winnings = 0;
+            self.balances.insert(&balance_key, &b);
+
+            let receiver = to.as_ref().unwrap_or(&user).clone();
+            
+            ext_ft::ext(token.clone())
+                .with_attached_deposit(ONE_YOCTO)
+                .with_static_gas(GAS_FOR_FT_TRANSFER)
+                .ft_transfer(receiver, U128(total), None);
+            
+            env::log_str(&format!(
+                "AdminForceWithdrawBatch {{ user: {}, token: {}, total: {} }}",
+                user, token, total
+            ));
+        }
+    }
+
     #[private]
     pub fn resolve_withdraw_winnings(
         &mut self,
@@ -549,6 +695,52 @@ impl EscrowLedger {
         }
     }
 
+    #[private]
+    pub fn resolve_withdraw_pool(&mut self, token: AccountId, amount: U128) {
+        let failed = if env::promise_results_count() == 0 {
+            true
+        } else {
+            !matches!(env::promise_result(0), PromiseResult::Successful(_))
+        };
+        if failed {
+            let mut pool = self.house_pool.get(&token).unwrap_or(0);
+            pool = pool.saturating_add(amount.0);
+            self.house_pool.insert(&token, &pool);
+            env::log_str(&format!(
+                "WithdrawPoolReverted {{ token: {}, amount: {} }}",
+                token,
+                amount.0
+            ));
+        }
+    }
+
+    #[private]
+    pub fn resolve_admin_force_withdraw(
+        &mut self,
+        token: AccountId,
+        user: AccountId,
+        principal: U128,
+        winnings: U128,
+    ) {
+        let failed = if env::promise_results_count() == 0 {
+            true
+        } else {
+            !matches!(env::promise_result(0), PromiseResult::Successful(_))
+        };
+        if failed {
+            // Revert: restore balances if transfer failed
+            let balance_key = key(&token, &user);
+            let mut b = self.balances.get(&balance_key).unwrap_or_default();
+            b.principal = b.principal.saturating_add(principal.0);
+            b.winnings = b.winnings.saturating_add(winnings.0);
+            self.balances.insert(&balance_key, &b);
+            env::log_str(&format!(
+                "AdminForceWithdrawReverted {{ user: {}, token: {}, principal: {}, winnings: {} }}",
+                user, token, principal.0, winnings.0
+            ));
+        }
+    }
+
     /* ===================== Internal helpers ===================== */
     fn sum_user_balances(&self, token: &AccountId) -> (u128, u128) {
         // This is a hint view. A full sum would require tracking aggregates on write.
@@ -585,6 +777,8 @@ trait EscrowLedgerCallbacks {
     fn resolve_withdraw_winnings(&mut self, token: AccountId, caller: AccountId, amount: U128);
     fn resolve_withdraw_principal(&mut self, token: AccountId, caller: AccountId, amount: U128);
     fn resolve_sweep_fees(&mut self, token: AccountId, amount: U128);
+    fn resolve_withdraw_pool(&mut self, token: AccountId, amount: U128);
+    fn resolve_admin_force_withdraw(&mut self, token: AccountId, user: AccountId, principal: U128, winnings: U128);
 }
 
 /* ===================== Utilities ===================== */

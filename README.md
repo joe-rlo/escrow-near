@@ -132,27 +132,7 @@ If you upgrade an already-initialized contract to the version that introduces ad
 near call <contract-id> migrate '{}' --accountId <owner-account-id>
 ```
 
-The migration keeps all existing balances, pools, and settings intact and registers the owner as the initial admin. You can optionally seed per-token totals as part of the same call if you already know them:
-
-```bash
-near call <contract-id> migrate '{
-  "seeds": [
-    {"token": "<token-account-id>", "sum_principal": "1000000000000000000", "sum_winnings": "500000000000000000"}
-  ]
-}' --accountId <owner-account-id>
-```
-
-When upgrading from the admin-enabled version to the release that tracks running balance totals, run:
-
-```bash
-near call <contract-id> migrate_totals '{
-  "seeds": [
-    {"token": "<token-account-id>", "sum_principal": "1000000000000000000", "sum_winnings": "500000000000000000"}
-  ]
-}' --accountId <owner-account-id>
-```
-
-Pass an empty array if you plan to seed totals later. After migration you can correct or update any token totals with the `set_token_totals` change method documented below.
+The migration keeps all existing balances, pools, and settings intact and registers the owner as the initial admin. No seeding is required for totals because this contract does not track running aggregates on chain.
 
 ## How It Works
 
@@ -267,9 +247,9 @@ near call <contract-id> set_params \
   '{
     "token": "<token-account-id>",
     "params": {
-      "fee_bps_winnings": 300,
+      "fee_bps_winnings": 500,
       "paused": false,
-      "max_payout_bps_of_pool": 6000
+      "max_payout_bps_of_pool": 5000
     }
   }' \
   --accountId <owner-account-id> \
@@ -335,16 +315,6 @@ near call <contract-id> remove_admin \
   --depositYocto 1
 ```
 
-# Manage token totals (owner only)
-near call <contract-id> set_token_totals \
-  '{
-    "token": "<token-account-id>",
-    "sum_principal": "1000000000000000000",
-    "sum_winnings": "500000000000000000"
-  }' \
-  --accountId <owner-account-id> \
-  --depositYocto 1
-
 #### Sweep Fees
 
 ```bash
@@ -388,15 +358,15 @@ near view <contract-id> is_admin \
 **Returns:**
 ```json
 {
-  "sum_principal": "1000000000000000000",
-  "sum_winnings": "500000000000000000",
+  "sum_principal": "0",
+  "sum_winnings": "0",
   "house_pool": "50000000000000000000000000",
   "fee_vault": "200000000000000000000000",
   "on_chain_balance_hint": "100000000000000000000000000"
 }
 ```
 
-Totals are updated incrementally on every balance change. Use `set_token_totals` if you ever need to reconcile them after an external adjustment.
+Totals are hint-only for the user sums; `sum_principal` and `sum_winnings` return zero because the contract does not maintain aggregates on chain. `house_pool` and `fee_vault` are per-token ledgers that reflect on-chain state.
 
 #### Get Parameters
 
@@ -408,7 +378,7 @@ near view <contract-id> get_params \
 **Returns:**
 ```json
 {
-  "fee_bps_winnings": 200,
+  "fee_bps_winnings": 500,
   "paused": false,
   "max_payout_bps_of_pool": 5000
 }
